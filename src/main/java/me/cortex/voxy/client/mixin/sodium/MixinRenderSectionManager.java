@@ -4,6 +4,7 @@ import me.cortex.voxy.client.ICheekyClientChunkCache;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
 import me.cortex.voxy.client.core.VoxyRenderSystem;
+import me.cortex.voxy.client.core.util.RenderPassGuard;
 import me.cortex.voxy.common.world.service.VoxelIngestService;
 import net.caffeinemc.mods.sodium.client.gl.device.CommandList;
 import net.caffeinemc.mods.sodium.client.render.chunk.RenderSection;
@@ -86,18 +87,18 @@ public class MixinRenderSectionManager {
     private boolean voxy$updateOnUpload(RenderSection instance, BuiltSectionInfo info) {
         boolean wasBuilt = instance.getFlags()!=0;
         int flags = instance.getFlags();
-        instance.setInfo(info);
+        boolean changed = instance.setInfo(info);
         if (wasBuilt == (instance.getFlags()!=0)) {//Only want to do stuff on change
-            return true;
+            return changed;
         }
 
         flags |= instance.getFlags();
         if (flags == 0)//Only process things with stuff
-            return true;
+            return changed;
 
         VoxyRenderSystem system = ((IGetVoxyRenderSystem)(this.level.levelRenderer)).voxy$getRenderSystem();
         if (system == null) {
-            return true;
+            return changed;
         }
         int x = instance.getChunkX(), y = instance.getChunkY(), z = instance.getChunkZ();
 
@@ -131,7 +132,7 @@ public class MixinRenderSectionManager {
 
         //The chunk bound mask is streamed from sodium's render-list traversal (MixinSectionCollector),
         //not tracked from build events - nothing to update here
-        return true;
+        return changed;
     }
 
     //The bound mask mirrors sodium's render list: restart the stream whenever sodium rebuilds it.
@@ -139,7 +140,9 @@ public class MixinRenderSectionManager {
     @Inject(method = "createTerrainRenderList", at = @At("HEAD"))
     private void voxy$resetVisibleSectionStream(Camera camera, Viewport viewport, int frame, boolean spectator,
                                                CallbackInfoReturnable<Boolean> cir) {
-        if (this.level.levelRenderer == null || me.cortex.voxy.client.core.util.IrisUtil.irisShadowActive()) {
+        boolean secondary = RenderPassGuard.isSecondaryPass() || RenderPassGuard.isSecondaryCamera(camera);
+        RenderPassGuard.setSecondarySectionList(secondary);
+        if (secondary || this.level.levelRenderer == null || me.cortex.voxy.client.core.util.IrisUtil.irisShadowActive()) {
             return;
         }
         var system = ((IGetVoxyRenderSystem)(this.level.levelRenderer)).voxy$getRenderSystem();

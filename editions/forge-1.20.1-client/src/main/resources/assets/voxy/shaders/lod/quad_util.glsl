@@ -94,8 +94,8 @@ uvec3 makeRemainingAttributes(const in BlockModel model, const in Quad quad, uin
 
     if (modelHasBiomeLUT(model)) {
         tintColour = quadUsesBlendPalette(quad) != 0u
-                ? colourData[57344u + extractBlendIdx(quad)]
-                : colourData[tintColour + extractBiomeId(quad)];
+                ? colourData[modelIsFluid(model) ? 8192u + extractBiomeId(quad) : extractBlendIdx(quad)]
+                : colourData[8704u + tintColour + extractBiomeId(quad)];
     }
 
     #ifdef PATCHED_SHADER
@@ -110,10 +110,7 @@ uvec3 makeRemainingAttributes(const in BlockModel model, const in Quad quad, uin
 
     vec4 tinting = getLighting(lighting);
 
-    uint conditionalTinting = 0;
-    if (tintColour != uint(-1)) {
-        conditionalTinting = tintColour;
-    }
+    uint conditionalTinting = tintColour;
 
     uint addin = 0;
     if (!isTranslucent) {

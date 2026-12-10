@@ -69,15 +69,6 @@ public class VoxyNeoForgeConfig {
             .comment("Safety distance between the handoff outer edge and vanilla render distance, in blocks")
             .defineInRange("lodBoundaryInset", 8, 8, 32);
 
-    private static final ModConfigSpec.BooleanValue ENABLE_EXTENDED_REQUEST_DISTANCE = BUILDER
-            .comment("Enable FakeSight-style extended chunk requests for Voxy ingestion")
-            .define("enableExtendedRequestDistance", false);
-
-    private static final ModConfigSpec.IntValue REQUEST_DISTANCE = BUILDER
-            .comment("Requested chunk radius. Higher values increase world-generation load.")
-            .defineInRange("requestDistance", 48,
-                    VoxyConfig.MIN_REQUEST_DISTANCE, VoxyConfig.MAX_REQUEST_DISTANCE);
-
     // ---- 世界兼容与远景实体 -------------------------------------------
 
     private static final ModConfigSpec.IntValue EARTH_CURVE_RATIO = BUILDER
@@ -115,6 +106,28 @@ public class VoxyNeoForgeConfig {
             .comment("Show render statistics in F3 debug screen",
                      "Displays LOD traversal counts, visible sections, and quad counts")
             .define("renderStatistics", false);
+
+    private static final ModConfigSpec.BooleanValue SABLE_LOD_RENDERING = BUILDER
+            .comment("Render loaded Sable structures beyond vanilla view distance.")
+            .define("sableLodRendering", true);
+
+    private static final ModConfigSpec.IntValue SABLE_LOD_MAX_CHUNKS = BUILDER
+            .comment("Sable display distance in chunks. 0 follows the LOD radius.")
+            .defineInRange("aeronauticsContraptionMaxChunks", 0, 0, 192);
+
+    private static final ModConfigSpec.BooleanValue SABLE_LOD_FORCE_LOADING = BUILDER
+            .comment("Keep distant Sable structures loaded in single-player. Increases loading and simulation work.",
+                     "Disabled by default. Dedicated servers use voxy-server.toml instead.")
+            .define("sableLodForceLoading", false);
+
+    private static final ModConfigSpec.IntValue SABLE_LOD_LOAD_DISTANCE_CHUNKS = BUILDER
+            .comment("Single-player Sable active-loading radius in chunks, capped by display distance.")
+            .defineInRange("sableLodLoadDistanceChunks", 32, 8, 192);
+
+    private static final ModConfigSpec.IntValue SABLE_LOD_LOAD_BUDGET = BUILDER
+            .comment("New Sable ticket and holding-chunk load requests per tick per dimension in single-player.",
+                     "Limits new requests, not total loaded structures or their simulation cost.")
+            .defineInRange("sableLodLoadBudget", 4, 1, 64);
 
     private static final ModConfigSpec.BooleanValue DISTANT_TRAINS = BUILDER
             .comment("Render Create trains beyond the vanilla view distance, in the LOD")
@@ -204,6 +217,26 @@ public class VoxyNeoForgeConfig {
             .comment("Maximum Domum Ornamentum LOD distance in chunks. 0 follows Voxy's LOD radius.")
             .defineInRange("distantDomumMaxChunks", 0, 0, 192);
 
+    private static final ModConfigSpec.BooleanValue DISTANT_AE2_CABLES = BUILDER
+            .comment("Render AE2 cables, facades, and simplified parts in the distant LOD")
+            .define("distantAe2Cables", true);
+
+    private static final ModConfigSpec.IntValue DISTANT_AE2_CABLES_MAX_CHUNKS = BUILDER
+            .comment("Maximum AE2 cable LOD distance in chunks. 0 follows Voxy's LOD radius.")
+            .defineInRange("distantAe2CablesMaxChunks", 0, 0, 192);
+
+    private static final ModConfigSpec.BooleanValue DISTANT_MEKANISM_MACHINES = BUILDER
+            .comment("Render special/large Mekanism machines (wind generators, digital miners, etc.) in the distant LOD")
+            .define("distantMekanismMachines", true);
+
+    private static final ModConfigSpec.IntValue DISTANT_MEKANISM_MACHINES_MAX_CHUNKS = BUILDER
+            .comment("Maximum Mekanism machine LOD distance in chunks. 0 follows Voxy's LOD radius.")
+            .defineInRange("distantMekanismMachinesMaxChunks", 0, 0, 192);
+
+    private static final ModConfigSpec.IntValue DISTANT_MEKANISM_ROTOR_MAX_BLOCKS = BUILDER
+            .comment("Maximum distance in blocks for animated wind generator rotors. 0 disables rotation.")
+            .defineInRange("distantMekanismRotorMaxBlocks", 384, 0, 1024);
+
     public static final ModConfigSpec SPEC = BUILDER.build();
 
     private VoxyNeoForgeConfig() {
@@ -227,9 +260,12 @@ public class VoxyNeoForgeConfig {
         VoxyConfig.CONFIG.enableLodBoundaryFade = ENABLE_LOD_BOUNDARY_FADE.get();
         VoxyConfig.CONFIG.lodBoundaryFadeLength = LOD_BOUNDARY_FADE_LENGTH.get();
         VoxyConfig.CONFIG.lodBoundaryInset = LOD_BOUNDARY_INSET.get();
-        VoxyConfig.CONFIG.enableExtendedRequestDistance = ENABLE_EXTENDED_REQUEST_DISTANCE.get();
-        VoxyConfig.CONFIG.requestDistance = REQUEST_DISTANCE.get();
         VoxyConfig.CONFIG.earthCurveRatio = EARTH_CURVE_RATIO.get();
+        VoxyConfig.CONFIG.sableLodRendering = SABLE_LOD_RENDERING.get();
+        VoxyConfig.CONFIG.aeronauticsContraptionMaxChunks = SABLE_LOD_MAX_CHUNKS.get();
+        VoxyConfig.CONFIG.sableLodForceLoading = SABLE_LOD_FORCE_LOADING.get();
+        VoxyConfig.CONFIG.sableLodLoadDistanceChunks = SABLE_LOD_LOAD_DISTANCE_CHUNKS.get();
+        VoxyConfig.CONFIG.sableLodLoadBudget = SABLE_LOD_LOAD_BUDGET.get();
         VoxyConfig.CONFIG.distantTrains = DISTANT_TRAINS.get();
         VoxyConfig.CONFIG.distantTrainMaxChunks = DISTANT_TRAIN_MAX_CHUNKS.get();
         VoxyConfig.CONFIG.distantTracks = DISTANT_TRACKS.get();
@@ -251,6 +287,11 @@ public class VoxyNeoForgeConfig {
         VoxyConfig.CONFIG.distantLittleTilesMaxChunks = DISTANT_LITTLETILES_MAX_CHUNKS.get();
         VoxyConfig.CONFIG.distantDomum = DISTANT_DOMUM.get();
         VoxyConfig.CONFIG.distantDomumMaxChunks = DISTANT_DOMUM_MAX_CHUNKS.get();
+        VoxyConfig.CONFIG.distantAe2Cables = DISTANT_AE2_CABLES.get();
+        VoxyConfig.CONFIG.distantAe2CablesMaxChunks = DISTANT_AE2_CABLES_MAX_CHUNKS.get();
+        VoxyConfig.CONFIG.distantMekanismMachines = DISTANT_MEKANISM_MACHINES.get();
+        VoxyConfig.CONFIG.distantMekanismMachinesMaxChunks = DISTANT_MEKANISM_MACHINES_MAX_CHUNKS.get();
+        VoxyConfig.CONFIG.distantMekanismRotorMaxBlocks = DISTANT_MEKANISM_ROTOR_MAX_BLOCKS.get();
         VoxyConfig.CONFIG.enableFarPlayerRendering = ENABLE_FAR_PLAYER_RENDERING.get();
         VoxyConfig.CONFIG.enableFarVehicleRendering = ENABLE_FAR_VEHICLE_RENDERING.get();
         VoxyConfig.CONFIG.renderFarPlayerNames = RENDER_FAR_PLAYER_NAMES.get();
@@ -263,7 +304,8 @@ public class VoxyNeoForgeConfig {
     }
 
     /** 将 VoxyConfig 的当前值回写到 NeoForge 配置，以保持 Mods 菜单一致。 */
-    private static void syncFromVoxyConfig() {
+    public static void syncFromVoxyConfig() {
+        if (!SPEC.isLoaded() || VoxyConfig.CONFIG == null) return;
         VoxyConfig.CONFIG.sanitize();
         ENABLED.set(VoxyConfig.CONFIG.enabled);
         ENABLE_RENDERING.set(VoxyConfig.CONFIG.enableRendering);
@@ -277,9 +319,12 @@ public class VoxyNeoForgeConfig {
         ENABLE_LOD_BOUNDARY_FADE.set(VoxyConfig.CONFIG.enableLodBoundaryFade);
         LOD_BOUNDARY_FADE_LENGTH.set(VoxyConfig.CONFIG.lodBoundaryFadeLength);
         LOD_BOUNDARY_INSET.set(VoxyConfig.CONFIG.lodBoundaryInset);
-        ENABLE_EXTENDED_REQUEST_DISTANCE.set(VoxyConfig.CONFIG.enableExtendedRequestDistance);
-        REQUEST_DISTANCE.set(VoxyConfig.CONFIG.requestDistance);
         EARTH_CURVE_RATIO.set(VoxyConfig.CONFIG.earthCurveRatio);
+        SABLE_LOD_RENDERING.set(VoxyConfig.CONFIG.sableLodRendering);
+        SABLE_LOD_MAX_CHUNKS.set(VoxyConfig.CONFIG.aeronauticsContraptionMaxChunks);
+        SABLE_LOD_FORCE_LOADING.set(VoxyConfig.CONFIG.sableLodForceLoading);
+        SABLE_LOD_LOAD_DISTANCE_CHUNKS.set(VoxyConfig.CONFIG.sableLodLoadDistanceChunks);
+        SABLE_LOD_LOAD_BUDGET.set(VoxyConfig.CONFIG.sableLodLoadBudget);
         DISTANT_TRAINS.set(VoxyConfig.CONFIG.distantTrains);
         DISTANT_TRAIN_MAX_CHUNKS.set(VoxyConfig.CONFIG.distantTrainMaxChunks);
         DISTANT_TRACKS.set(VoxyConfig.CONFIG.distantTracks);
@@ -301,6 +346,11 @@ public class VoxyNeoForgeConfig {
         DISTANT_LITTLETILES_MAX_CHUNKS.set(VoxyConfig.CONFIG.distantLittleTilesMaxChunks);
         DISTANT_DOMUM.set(VoxyConfig.CONFIG.distantDomum);
         DISTANT_DOMUM_MAX_CHUNKS.set(VoxyConfig.CONFIG.distantDomumMaxChunks);
+        DISTANT_AE2_CABLES.set(VoxyConfig.CONFIG.distantAe2Cables);
+        DISTANT_AE2_CABLES_MAX_CHUNKS.set(VoxyConfig.CONFIG.distantAe2CablesMaxChunks);
+        DISTANT_MEKANISM_MACHINES.set(VoxyConfig.CONFIG.distantMekanismMachines);
+        DISTANT_MEKANISM_MACHINES_MAX_CHUNKS.set(VoxyConfig.CONFIG.distantMekanismMachinesMaxChunks);
+        DISTANT_MEKANISM_ROTOR_MAX_BLOCKS.set(VoxyConfig.CONFIG.distantMekanismRotorMaxBlocks);
         ENABLE_FAR_PLAYER_RENDERING.set(VoxyConfig.CONFIG.enableFarPlayerRendering);
         ENABLE_FAR_VEHICLE_RENDERING.set(VoxyConfig.CONFIG.enableFarVehicleRendering);
         RENDER_FAR_PLAYER_NAMES.set(VoxyConfig.CONFIG.renderFarPlayerNames);

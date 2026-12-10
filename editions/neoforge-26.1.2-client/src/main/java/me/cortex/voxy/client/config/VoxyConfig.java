@@ -12,6 +12,7 @@ import net.neoforged.fml.loading.FMLPaths;
 
 import java.io.FileReader;
 import java.io.IOException;
+import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Locale;
@@ -32,7 +33,7 @@ public class VoxyConfig {
     private static final Gson GSON = new GsonBuilder()
             .setFieldNamingPolicy(FieldNamingPolicy.LOWER_CASE_WITH_UNDERSCORES)
             .setPrettyPrinting()
-            .excludeFieldsWithModifiers(java.lang.reflect.Modifier.PRIVATE)
+            .excludeFieldsWithModifiers(Modifier.PRIVATE, Modifier.STATIC, Modifier.TRANSIENT)
             .create();
 
     public static VoxyConfig CONFIG = loadOrCreate();
@@ -56,8 +57,6 @@ public class VoxyConfig {
     public int earthCurveRatio;
     public int biomeBlendRadius = 2;
     public String biomeBlendScope = "water";
-    public boolean enableExtendedRequestDistance;
-    public int requestDistance = 48;
     public boolean showJoinMessage = true;
     public boolean upgradeCleanupNoticeShown;
     public boolean enableLodBoundaryFade = true;
@@ -179,15 +178,10 @@ public class VoxyConfig {
         this.lodBoundaryFadeLength = Math.clamp(this.lodBoundaryFadeLength, 8, 64);
         this.lodBoundaryInset = Math.clamp(this.lodBoundaryInset, 8, 32);
         this.biomeBlendRadius = Math.clamp(this.biomeBlendRadius, 0, 7);
-        this.requestDistance = Math.clamp(this.requestDistance, 8, 48);
         if (!"water".equals(this.biomeBlendScope) && !"water_grass".equals(this.biomeBlendScope)) {
             this.biomeBlendScope = "water";
         }
         this.setLeafLodMode(this.getLeafLodMode());
-    }
-
-    public int getRequestDistance() {
-        return Math.clamp(this.requestDistance, 8, 48);
     }
 
     private static Path getConfigPath() {

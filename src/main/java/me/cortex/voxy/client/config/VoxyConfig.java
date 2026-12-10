@@ -34,8 +34,6 @@ public class VoxyConfig {
     }
 
     // 配置范围和渲染精度档位是设置界面的共享来源。
-    public static final int MIN_REQUEST_DISTANCE = 8;
-    public static final int MAX_REQUEST_DISTANCE = 48;
     public static final int MAX_CLOUD_DISTANCE = 128;
     public static final float MIN_SUBDIVISION_SIZE = 28.0f;
     public static final float MAX_SUBDIVISION_SIZE = 1024.0f;
@@ -56,6 +54,9 @@ public class VoxyConfig {
     public boolean ingestEnabled = true;
     public float sectionRenderDistance = 16;
     public boolean sableLodRendering = true;
+    public boolean sableLodForceLoading = false;
+    public int sableLodLoadDistanceChunks = 32;
+    public int sableLodLoadBudget = 4;
     // 可选模组的总开关和距离上限；0 表示使用完整 LOD 半径。
     public int aeronauticsContraptionMaxChunks = 0;
     public boolean distantTrains = true;
@@ -81,6 +82,11 @@ public class VoxyConfig {
     public int distantLittleTilesMaxChunks = 0;
     public boolean distantDomum = true;
     public int distantDomumMaxChunks = 0;
+    public boolean distantAe2Cables = true;
+    public int distantAe2CablesMaxChunks = 0;
+    public boolean distantMekanismMachines = true;
+    public int distantMekanismMachinesMaxChunks = 0;
+    public int distantMekanismRotorMaxBlocks = 384;
     public int distantContraptionGpuBudgetMiB = 48;
     public int distantKineticGpuBudgetMiB = 32;
     // 画面和资源开销选项。
@@ -102,8 +108,6 @@ public class VoxyConfig {
     public int lodBoundaryFadeLength = 16;
     public int lodBoundaryInset = 8;
     public int earthCurveRatio = 0;
-    public boolean enableExtendedRequestDistance = false;
-    public int requestDistance = 48;
     public String ssaoMode;
     public boolean useEnvironmentalFog = true;
     public String leafLodMode = "balanced";
@@ -122,11 +126,6 @@ public class VoxyConfig {
     public int sectionArrayPoolMiB = 100;
     public boolean experimentalOpaqueNearFirst = false;
     public boolean experimentalChunkMaskHalfRes = false;
-
-    /** 返回经过范围修正的扩展区块请求距离。 */
-    public int getRequestDistance() {
-        return Math.clamp(this.requestDistance, MIN_REQUEST_DISTANCE, MAX_REQUEST_DISTANCE);
-    }
 
     /** 将 LOD 半径转换为远景实体使用的方块距离。 */
     public int getFarEntityRenderDistanceBlocks() {
@@ -209,6 +208,7 @@ public class VoxyConfig {
             var config = new VoxyConfig();
             config.enabled = false;
             config.enableRendering = false;
+            config.syncRuntime();
             return config;
         }
 
@@ -218,6 +218,7 @@ public class VoxyConfig {
                 VoxyConfig config = GSON.fromJson(reader, VoxyConfig.class);
                 if (config != null) {
                     config.sanitize();
+                    config.syncRuntime();
                     return config;
                 }
                 Logger.error("Failed to load Voxy config; resetting it");
@@ -239,13 +240,14 @@ public class VoxyConfig {
         WorldSection.setArrayPoolCapMiB(this.sectionArrayPoolMiB);
         this.sectionRenderDistance = Math.clamp(this.sectionRenderDistance, 0.625f, 64.0f);
         this.setRenderQualityLevel(this.getRenderQualityLevel());
-        this.requestDistance = Math.clamp(this.requestDistance, MIN_REQUEST_DISTANCE, MAX_REQUEST_DISTANCE);
         // Older builds measured this percentage against one sixteenth of the LOD radius.
         if (this.fogDistancePercent > 200) {
             this.fogDistancePercent = Math.max(5, Math.round(this.fogDistancePercent / 16.0f));
         }
         this.fogDistancePercent = Math.clamp(this.fogDistancePercent, 5, 200);
         this.skyFogDistance = Math.clamp(this.skyFogDistance, 0, 1024);
+        this.earthCurveRatio = Math.clamp(this.earthCurveRatio, 0, 5000);
+        if (this.earthCurveRatio > 0 && this.earthCurveRatio < 50) this.earthCurveRatio = 50;
         this.cloudDistance = Math.clamp(this.cloudDistance, 0, MAX_CLOUD_DISTANCE);
         this.fogIntensity = Math.clamp(this.fogIntensity, 0.0f, 1.0f);
         this.fogDensity = Math.clamp(this.fogDensity, 0.0f, 1.0f);
@@ -255,6 +257,11 @@ public class VoxyConfig {
         this.setLeafLodMode(this.getLeafLodMode());
         this.farPlayerAnimationDistance = Math.clamp(this.farPlayerAnimationDistance, 0, 32768);
         this.aeronauticsContraptionMaxChunks = Math.clamp(this.aeronauticsContraptionMaxChunks, 0, 192);
+        this.distantAe2CablesMaxChunks = Math.clamp(this.distantAe2CablesMaxChunks, 0, 192);
+        this.distantMekanismMachinesMaxChunks = Math.clamp(this.distantMekanismMachinesMaxChunks, 0, 192);
+        this.distantMekanismRotorMaxBlocks = Math.clamp(this.distantMekanismRotorMaxBlocks, 0, 1024);
+        this.sableLodLoadDistanceChunks = Math.clamp(this.sableLodLoadDistanceChunks, 8, 192);
+        this.sableLodLoadBudget = Math.clamp(this.sableLodLoadBudget, 1, 64);
         this.biomeBlendRadius = Math.clamp(this.biomeBlendRadius, 0, 7);
         if (!"water".equals(this.biomeBlendScope) && !"water_grass".equals(this.biomeBlendScope)) {
             this.biomeBlendScope = "water";
@@ -262,14 +269,15 @@ public class VoxyConfig {
     }
 
     public void save() {
+        this.sanitize();
+        this.syncRuntime();
+        // CONFIG 初始化期间尚未赋值，不能从配置桥反向读取它。
+        if (this == CONFIG) VoxyNeoForgeConfig.syncFromVoxyConfig();
         if (!VoxyCommon.isAvailable()) {
             Logger.info("Not saving config since voxy is unavailable");
-            this.syncSableContraptionRenderDistance();
-            this.syncDistantTrainConfig();
             return;
         }
 
-        this.sanitize();
         Path path = getConfigPath();
         Path temporary = path.resolveSibling(path.getFileName() + ".tmp");
 
@@ -288,7 +296,9 @@ public class VoxyConfig {
             } catch (IOException ignored) {
             }
         }
+    }
 
+    private void syncRuntime() {
         this.syncSableContraptionRenderDistance();
         this.syncDistantTrainConfig();
     }
@@ -306,7 +316,10 @@ public class VoxyConfig {
         SableContraptionRenderDistance.updateClientConfig(
                 this.isRenderingEnabled() && this.sableLodRendering,
                 this.sectionRenderDistance,
-                this.aeronauticsContraptionMaxChunks
+                this.aeronauticsContraptionMaxChunks,
+                this.sableLodForceLoading,
+                this.sableLodLoadDistanceChunks,
+                this.sableLodLoadBudget
         );
     }
 

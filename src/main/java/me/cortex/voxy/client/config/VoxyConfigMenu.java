@@ -41,6 +41,8 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
         boolean framedBlocksInstalled = ModList.get().isLoaded("framedblocks");
         boolean littleTilesInstalled = ModList.get().isLoaded("littletiles");
         boolean domumInstalled = ModList.get().isLoaded("domum_ornamentum");
+        boolean ae2Installed = ModList.get().isLoaded("ae2");
+        boolean mekanismInstalled = me.cortex.voxy.commonImpl.compat.mekanism.MekanismCompat.ENABLED;
         boolean seasonsInstalled = EsCompatGate.shouldArm();
 
         var options = builder.registerModOptions("voxy", VoxyCommon.displayName(), VoxyCommon.MOD_VERSION)
@@ -51,10 +53,9 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                 generalPage(cfg, renderReload),
                 renderingPage(cfg, renderReload),
                 experimentalPage(cfg, renderReload),
-                fakesightPage(cfg),
                 compatibilityPage(cfg, renderReload, sableInstalled, createInstalled, powerGridInstalled,
                         copycatsInstalled, simulatedInstalled, framedBlocksInstalled, littleTilesInstalled,
-                        domumInstalled, seasonsInstalled));
+                        domumInstalled, ae2Installed, mekanismInstalled, seasonsInstalled));
     }
 
     /** 配置提交后执行需要即时生效的运行时操作。 */
@@ -66,13 +67,7 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                     }
                 }, "voxy:enabled")
                 .register("voxy:iris_reload", IrisUtil::reload)
-                .register("voxy:refresh_far_entities", FarEntityClient::sendHello)
-                .register("voxy:refresh_chunk_request", () -> {
-                    var minecraft = Minecraft.getInstance();
-                    if (minecraft.getConnection() != null) {
-                        minecraft.options.broadcastOptions();
-                    }
-                });
+                .register("voxy:refresh_far_entities", FarEntityClient::sendHello);
     }
 
     private static Page generalPage(VoxyConfig cfg, String renderReload) {
@@ -408,37 +403,12 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                 ).setEnablerAND("voxy:enabled", "voxy:rendering");
     }
 
-    private static Page fakesightPage(VoxyConfig cfg) {
-        return new Page(Component.translatable("voxy.config.fakesight"),
-                        new Group(Component.translatable("voxy.config.group.chunkRequests"),
-                                new BoolOption(
-                                        "voxy:fakesight_enabled",
-                                        Component.translatable("voxy.config.fakesight.enabled"),
-                                        ()->cfg.enableExtendedRequestDistance,
-                                        v->cfg.enableExtendedRequestDistance=v)
-                                        .setPostChangeFlags("voxy:refresh_chunk_request")
-                                        .setImpact(OptionImpact.HIGH),
-                                new IntOption(
-                                        "voxy:fakesight_request_distance",
-                                        Component.translatable("voxy.config.fakesight.distance"),
-                                        cfg::getRequestDistance, v->cfg.requestDistance=v,
-                                        new Range(VoxyConfig.MIN_REQUEST_DISTANCE,
-                                                VoxyConfig.MAX_REQUEST_DISTANCE, 1))
-                                        .setFormatter(v->Component.literal(Integer.toString(v)))
-                                        .setPostChangeFlags("voxy:refresh_chunk_request")
-                                        .setEnablerInherit("voxy:fakesight_enabled")
-                                        .setImpact(OptionImpact.HIGH)
-                        ).setEnablerInherit(s->Minecraft.getInstance().getConnection() == null
-                                || Minecraft.getInstance().hasSingleplayerServer(), ConfigState.UPDATE_ON_REBUILD)
-                ).setEnablerAND("voxy:enabled", "voxy:rendering");
-    }
-
     private static Page compatibilityPage(VoxyConfig cfg, String renderReload,
                                           boolean sableInstalled, boolean createInstalled,
                                           boolean powerGridInstalled, boolean copycatsInstalled,
                                           boolean simulatedInstalled, boolean framedBlocksInstalled,
                                           boolean littleTilesInstalled, boolean domumInstalled,
-                                          boolean seasonsInstalled) {
+                                          boolean ae2Installed, boolean mekanismInstalled, boolean seasonsInstalled) {
         return new Page(Component.translatable("voxy.config.compat"),
                         new Group(Component.translatable("voxy.config.group.create"),
                                 new BoolOption(
@@ -505,6 +475,29 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                                         .setFormatter(VoxyConfigMenu::formatCreateDistance)
                                         .setImpact(OptionImpact.MEDIUM)
                                         .setEnablerInherit(s->sableInstalled),
+                                new BoolOption(
+                                        "voxy:sable_lod_force_loading",
+                                        Component.translatable("voxy.config.compat.sableLodForceLoading"),
+                                        ()->cfg.sableLodForceLoading, v->cfg.sableLodForceLoading=v)
+                                        .setImpact(OptionImpact.HIGH)
+                                        .setEnablerInherit(s->sableInstalled),
+                                new IntOption(
+                                        "voxy:sable_lod_load_distance",
+                                        Component.translatable("voxy.config.compat.sableLodLoadDistance"),
+                                        ()->cfg.sableLodLoadDistanceChunks, v->cfg.sableLodLoadDistanceChunks=v,
+                                        new Range(8, 192, 8))
+                                        .setFormatter(VoxyConfigMenu::formatCreateDistance)
+                                        .setImpact(OptionImpact.HIGH)
+                                        .setEnablerInherit(s->sableInstalled && s.readBooleanOption(
+                                                ResourceLocation.parse("voxy:sable_lod_force_loading")), "voxy:sable_lod_force_loading"),
+                                new IntOption(
+                                        "voxy:sable_lod_load_budget",
+                                        Component.translatable("voxy.config.compat.sableLodLoadBudget"),
+                                        ()->cfg.sableLodLoadBudget, v->cfg.sableLodLoadBudget=v,
+                                        new Range(1, 64, 1))
+                                        .setImpact(OptionImpact.HIGH)
+                                        .setEnablerInherit(s->sableInstalled && s.readBooleanOption(
+                                                ResourceLocation.parse("voxy:sable_lod_force_loading")), "voxy:sable_lod_force_loading"),
                                 new BoolOption(
                                         "voxy:distant_simulated_lasers",
                                         Component.translatable("voxy.config.compat.distantSimulatedLasers"),
@@ -591,6 +584,44 @@ public class VoxyConfigMenu implements ConfigEntryPoint {
                                         .setFormatter(VoxyConfigMenu::formatCreateDistance)
                                         .setImpact(OptionImpact.MEDIUM)
                         ).setEnablerInherit(s->domumInstalled),
+                        new Group(Component.translatable("voxy.config.group.ae2"),
+                                new BoolOption(
+                                        "voxy:distant_ae2_cables",
+                                        Component.translatable("voxy.config.compat.distantAe2Cables"),
+                                        ()->cfg.distantAe2Cables, v->cfg.distantAe2Cables=v)
+                                        .setImpact(OptionImpact.LOW),
+                                new IntOption(
+                                        "voxy:distant_ae2_cables_distance",
+                                        Component.translatable("voxy.config.compat.distantAe2CablesDistance"),
+                                        ()->cfg.distantAe2CablesMaxChunks, v->cfg.distantAe2CablesMaxChunks=v,
+                                        new Range(0, 192, 8))
+                                        .setFormatter(VoxyConfigMenu::formatCreateDistance)
+                                        .setImpact(OptionImpact.LOW)
+                        ).setEnablerInherit(s->ae2Installed),
+                        new Group(Component.translatable("voxy.config.group.mekanism"),
+                                new BoolOption(
+                                        "voxy:distant_mekanism_machines",
+                                        Component.translatable("voxy.config.compat.distantMekanismMachines"),
+                                        ()->cfg.distantMekanismMachines, v->cfg.distantMekanismMachines=v)
+                                        .setImpact(OptionImpact.LOW),
+                                new IntOption(
+                                        "voxy:distant_mekanism_machines_distance",
+                                        Component.translatable("voxy.config.compat.distantMekanismMachinesDistance"),
+                                        ()->cfg.distantMekanismMachinesMaxChunks, v->cfg.distantMekanismMachinesMaxChunks=v,
+                                        new Range(0, 192, 8))
+                                        .setFormatter(VoxyConfigMenu::formatCreateDistance)
+                                        .setImpact(OptionImpact.LOW),
+                                new IntOption(
+                                        "voxy:distant_mekanism_rotor_distance",
+                                        Component.translatable("voxy.config.compat.distantMekanismRotorDistance"),
+                                        ()->cfg.distantMekanismRotorMaxBlocks, v->cfg.distantMekanismRotorMaxBlocks=v,
+                                        new Range(0, 1024, 32))
+                                        .setFormatter(v -> v == 0
+                                                ? Component.translatable("voxy.config.general.biomeBlendRadius.off")
+                                                : Component.translatable("voxy.config.unit.blocks", v))
+                                        .setEnablerInherit("voxy:distant_mekanism_machines")
+                                        .setImpact(OptionImpact.LOW)
+                        ).setEnablerInherit(s->mekanismInstalled),
                         new Group(Component.translatable("voxy.config.group.seasons"),
                                 new BoolOption(
                                         "voxy:es_snow_lod",

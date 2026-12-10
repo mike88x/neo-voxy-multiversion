@@ -4,6 +4,7 @@ import dev.ryanhcode.sable.api.sublevel.ServerSubLevelContainer;
 import dev.ryanhcode.sable.api.sublevel.SubLevelContainer;
 import dev.ryanhcode.sable.companion.math.BoundingBox3dc;
 import dev.ryanhcode.sable.sublevel.ServerSubLevel;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongIterator;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -37,13 +38,19 @@ public final class SableParentChunkLightSync {
         final LongOpenHashSet fullSent = new LongOpenHashSet();
         //Chunks that only ever got a light packet (outside the storage ring)
         final LongOpenHashSet lightSent = new LongOpenHashSet();
+        final LongOpenHashSet pending = new LongOpenHashSet();
+        int minChunkX, maxChunkX, minChunkZ, maxChunkZ, ringRadius;
+        long ringCenter;
+        ChunkTrackingView trackingView;
         long lastRefreshGameTime;
         long nextRefreshTick;
     }
 
     private static final Map<ServerLevel, Map<TrackingKey, TrackingState>> STATE = new WeakHashMap<>();
+    //Count subscriptions across player/structure pairs, including naturally loaded structures.
+    private static final Map<ServerLevel, Long2IntOpenHashMap> SUBSCRIPTIONS = new WeakHashMap<>();
     //chunkLong -> gameTime of the last block or light change, fed by the ChunkHolder hook. Bounded by
-    //the sable ticket footprint (markDirty filters on it) and pruned on the refresh cadence.
+    //the sent footprint and pruned on the refresh cadence or the final unsubscribe.
     private static final Map<ServerLevel, Long2LongOpenHashMap> DIRTY = new WeakHashMap<>();
 
     private static boolean unavailable;
@@ -56,7 +63,8 @@ public final class SableParentChunkLightSync {
             return;
         }
         long chunk = pos.toLong();
-        if (!SableLodChunkManager.isActiveLodChunk(level, chunk)) {
+        Long2IntOpenHashMap subscriptions = SUBSCRIPTIONS.get(level);
+        if (subscriptions == null || !subscriptions.containsKey(chunk)) {
             return;
         }
         DIRTY.computeIfAbsent(level, ignored -> new Long2LongOpenHashMap()).put(chunk, level.getGameTime());
@@ -64,6 +72,7 @@ public final class SableParentChunkLightSync {
 
     public static void onLevelClosed(ServerLevel level) {
         STATE.remove(level);
+        SUBSCRIPTIONS.remove(level);
         DIRTY.remove(level);
     }
 
@@ -73,15 +82,14 @@ public final class SableParentChunkLightSync {
         }
         if (level.players().isEmpty()) {
             //Nothing to send, and keys left behind would hold dead ServerPlayer references
-            STATE.remove(level);
-            DIRTY.remove(level);
+            onLevelClosed(level);
             return;
         }
 
         try {
             ServerSubLevelContainer container = SubLevelContainer.getContainer(level);
             if (container == null) {
-                STATE.remove(level);
+                onLevelClosed(level);
                 return;
             }
 
@@ -133,19 +141,25 @@ public final class SableParentChunkLightSync {
                 }
             }
 
-            states.keySet().removeIf(key -> !activeKeys.contains(key));
+            states.entrySet().removeIf(entry -> {
+                if (activeKeys.contains(entry.getKey())) return false;
+                releaseSubscriptions(level, entry.getValue());
+                return true;
+            });
             if (states.isEmpty()) {
-                STATE.remove(level);
+                onLevelClosed(level);
             }
             pruneDirty(level, dirty, gameTime);
         } catch (NoClassDefFoundError e) {
             unavailable = true;
             STATE.clear();
+            SUBSCRIPTIONS.clear();
             DIRTY.clear();
         } catch (RuntimeException | LinkageError e) {
             Logger.error("Disabling Voxy Sable parent chunk light sync after direct access failed", e);
             unavailable = true;
             STATE.clear();
+            SUBSCRIPTIONS.clear();
             DIRTY.clear();
         }
     }
@@ -181,41 +195,124 @@ public final class SableParentChunkLightSync {
         ChunkPos ringCenter = trackingView instanceof ChunkTrackingView.Positioned positioned
                 ? positioned.center() : player.chunkPosition();
 
+        boolean cacheableView = trackingView == ChunkTrackingView.EMPTY || trackingView instanceof ChunkTrackingView.Positioned;
+        boolean unchanged = cacheableView && trackingView.equals(state.trackingView)
+                && state.minChunkX == minChunkX && state.maxChunkX == maxChunkX
+                && state.minChunkZ == minChunkZ && state.maxChunkZ == maxChunkZ
+                && state.ringRadius == ringRadius && state.ringCenter == ringCenter.toLong();
+        if (unchanged && state.pending.isEmpty()) return;
+
         LevelLightEngine lightEngine = level.getLightEngine();
+        if (unchanged) {
+            // 足迹未变只重试尚未加载的区块，静止时不重复枚举已发送范围。
+            LongIterator pending = state.pending.iterator();
+            while (pending.hasNext()) {
+                long chunk = pending.nextLong();
+                if (syncChunk(level, player, state, trackingView, ringCenter, ringRadius, lightEngine,
+                        ChunkPos.getX(chunk), ChunkPos.getZ(chunk))) pending.remove();
+            }
+            return;
+        }
+
+        // 发送记录仅覆盖当前足迹；离开存储环的完整区块不能在回访时误判为仍被客户端持有。
+        pruneSent(level, state, state.fullSent, minChunkX, maxChunkX, minChunkZ, maxChunkZ, trackingView, ringCenter, ringRadius, true);
+        pruneSent(level, state, state.lightSent, minChunkX, maxChunkX, minChunkZ, maxChunkZ, trackingView, ringCenter, ringRadius, false);
+        state.pending.clear();
         for (int chunkX = minChunkX; chunkX <= maxChunkX; chunkX++) {
             for (int chunkZ = minChunkZ; chunkZ <= maxChunkZ; chunkZ++) {
-                long chunkLong = ChunkPos.asLong(chunkX, chunkZ);
-                if (trackingView.contains(chunkX, chunkZ)) {
-                    //Vanilla owns it; when it later leaves the view the server sends ForgetLevelChunk
-                    //and the client drops chunk and light both, so it counts as never-sent again
-                    state.fullSent.remove(chunkLong);
-                    state.lightSent.remove(chunkLong);
-                    continue;
-                }
-
-                LevelChunk chunk = level.getChunkSource().getChunkNow(chunkX, chunkZ);
-                if (chunk == null) {
-                    //Not loaded yet - retried next tick, per chunk, without re-sending its neighbours
-                    continue;
-                }
-
-                boolean inRing = Math.max(Math.abs(chunkX - ringCenter.x), Math.abs(chunkZ - ringCenter.z)) <= ringRadius;
-                if (inRing) {
-                    if (!state.fullSent.contains(chunkLong)) {
-                        player.connection.send(new ClientboundLevelChunkWithLightPacket(chunk, lightEngine, null, null));
-                        state.fullSent.add(chunkLong);
-                        state.lightSent.remove(chunkLong);
-                    }
-                } else {
-                    //Ring recentered away: the client already discarded the body it once accepted
-                    state.fullSent.remove(chunkLong);
-                    if (!state.lightSent.contains(chunkLong)) {
-                        player.connection.send(new ClientboundLightUpdatePacket(new ChunkPos(chunkX, chunkZ), lightEngine, null, null));
-                        state.lightSent.add(chunkLong);
-                    }
+                if (!syncChunk(level, player, state, trackingView, ringCenter, ringRadius, lightEngine, chunkX, chunkZ)) {
+                    state.pending.add(ChunkPos.asLong(chunkX, chunkZ));
                 }
             }
         }
+        state.minChunkX = minChunkX; state.maxChunkX = maxChunkX;
+        state.minChunkZ = minChunkZ; state.maxChunkZ = maxChunkZ;
+        state.ringCenter = ringCenter.toLong();
+        state.ringRadius = ringRadius;
+        state.trackingView = trackingView;
+    }
+
+    private static void pruneSent(ServerLevel level, TrackingState state, LongOpenHashSet sent,
+                                  int minX, int maxX, int minZ, int maxZ,
+                                  ChunkTrackingView view, ChunkPos center, int radius, boolean full) {
+        LongIterator iterator = sent.iterator();
+        while (iterator.hasNext()) {
+            long chunk = iterator.nextLong();
+            int x = ChunkPos.getX(chunk), z = ChunkPos.getZ(chunk);
+            if (x < minX || x > maxX || z < minZ || z > maxZ || view.contains(x, z)
+                    || (full && Math.max(Math.abs(x - center.x), Math.abs(z - center.z)) > radius)) {
+                iterator.remove();
+                if (!state.fullSent.contains(chunk) && !state.lightSent.contains(chunk)) {
+                    unsubscribe(level, chunk);
+                }
+            }
+        }
+    }
+
+    private static boolean syncChunk(ServerLevel level, ServerPlayer player, TrackingState state,
+                                     ChunkTrackingView view, ChunkPos center, int radius, LevelLightEngine lightEngine,
+                                     int x, int z) {
+        long chunk = ChunkPos.asLong(x, z);
+        if (view.contains(x, z)) {
+            removeSent(level, state, chunk);
+            return true;
+        }
+        boolean inRing = Math.max(Math.abs(x - center.x), Math.abs(z - center.z)) <= radius;
+        if (inRing && state.fullSent.contains(chunk)) return true;
+        if (!inRing) {
+            if (state.fullSent.contains(chunk)) removeSent(level, state, chunk);
+            if (state.lightSent.contains(chunk)) return true;
+        }
+        LevelChunk loaded = level.getChunkSource().getChunkNow(x, z);
+        if (loaded == null) return false;
+        if (inRing) {
+            player.connection.send(new ClientboundLevelChunkWithLightPacket(loaded, lightEngine, null, null));
+        } else {
+            player.connection.send(new ClientboundLightUpdatePacket(new ChunkPos(x, z), lightEngine, null, null));
+        }
+        recordSent(level, state, chunk, inRing);
+        return true;
+    }
+
+    private static void recordSent(ServerLevel level, TrackingState state, long chunk, boolean full) {
+        boolean alreadySent = state.fullSent.contains(chunk) || state.lightSent.contains(chunk);
+        if (full) {
+            state.fullSent.add(chunk);
+            state.lightSent.remove(chunk);
+        } else {
+            state.lightSent.add(chunk);
+            state.fullSent.remove(chunk);
+        }
+        if (!alreadySent) {
+            SUBSCRIPTIONS.computeIfAbsent(level, ignored -> new Long2IntOpenHashMap()).addTo(chunk, 1);
+        }
+    }
+
+    private static void removeSent(ServerLevel level, TrackingState state, long chunk) {
+        boolean full = state.fullSent.remove(chunk);
+        boolean light = state.lightSent.remove(chunk);
+        if (full || light) unsubscribe(level, chunk);
+    }
+
+    private static void releaseSubscriptions(ServerLevel level, TrackingState state) {
+        LongIterator full = state.fullSent.iterator();
+        while (full.hasNext()) unsubscribe(level, full.nextLong());
+        LongIterator light = state.lightSent.iterator();
+        while (light.hasNext()) unsubscribe(level, light.nextLong());
+    }
+
+    private static void unsubscribe(ServerLevel level, long chunk) {
+        Long2IntOpenHashMap subscriptions = SUBSCRIPTIONS.get(level);
+        if (subscriptions == null) return;
+        int count = subscriptions.get(chunk);
+        if (count > 1) {
+            subscriptions.put(chunk, count - 1);
+            return;
+        }
+        subscriptions.remove(chunk);
+        if (subscriptions.isEmpty()) SUBSCRIPTIONS.remove(level);
+        Long2LongOpenHashMap dirty = DIRTY.get(level);
+        if (dirty != null) dirty.remove(chunk);
     }
 
     private static void refreshDirty(ServerLevel level, ServerPlayer player, TrackingState state,

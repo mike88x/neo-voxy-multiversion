@@ -3,6 +3,8 @@ plugins {
     id 'maven-publish'
 }
 
+sourceSets.main.java.srcDir('../../shared/seedgen/java')
+
 version = project.mod_version
 group = project.maven_group
 
@@ -153,9 +155,7 @@ jar {
         exclude 'META-INF/*.SF', 'META-INF/*.RSA', 'META-INF/*.DSA'
         exclude 'module-info.class', 'META-INF/versions/**/module-info.class'
     }
-    from('LICENSE.md') {
-        rename { "LICENSE_${project.archives_base_name}.md" }
-    }
+    from('../../README.md')
 }
 
 tasks.named('remapJar') {
@@ -286,4 +286,8 @@ publishing {
     publications {
         mavenJava(MavenPublication) { from components.java }
     }
+}
+
+tasks.named('jar') {
+    manifest.attributes('MixinConnector': 'me.cortex.voxy.client.compat.seedgen.ForgeSeedGenConnector')
 }
