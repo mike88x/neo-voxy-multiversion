@@ -1,5 +1,9 @@
 package me.cortex.voxy.client.compat.mekanism;
 
+import it.unimi.dsi.fastutil.objects.ReferenceLinkedOpenHashSet;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
+import me.cortex.voxy.client.compat.MeshUploadBudget;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexConsumer;
@@ -8,6 +12,7 @@ import me.cortex.voxy.client.compat.AuxiliaryTableLoader;
 import me.cortex.voxy.client.compat.LodPipelineHooks;
 import me.cortex.voxy.client.compat.NearbyBuckets;
 import me.cortex.voxy.client.compat.SectionHandoff;
+import me.cortex.voxy.client.compat.NativeDepthProtection;
 import me.cortex.voxy.client.compat.create.DistantMesh;
 import me.cortex.voxy.client.compat.create.DistantMeshBuilder;
 import me.cortex.voxy.client.compat.create.DistantShaders;
@@ -53,14 +58,14 @@ import net.neoforged.neoforge.client.model.data.ModelData;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+
 import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -87,16 +92,17 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
 
     private final ConcurrentLinkedQueue<Update> updates = new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<BakeResult> completedBakes = new ConcurrentLinkedQueue<>();
-    private final Map<Long, Entry> sections = new HashMap<>();
-    private final Map<Long, HashSet<Long>> spatialBuckets = new HashMap<>();
-    private final ArrayList<Entry> candidates = new ArrayList<>();
+    private final Long2ObjectOpenHashMap<Entry> sections = new Long2ObjectOpenHashMap<>();
+    private final Long2ObjectOpenHashMap<LongLinkedOpenHashSet> spatialBuckets = new Long2ObjectOpenHashMap<>();
+    private final ReferenceLinkedOpenHashSet<Entry> candidates = new ReferenceLinkedOpenHashSet<>();
+    private final NativeDepthProtection.Candidates<Entry> nativeCandidates = new NativeDepthProtection.Candidates<>();
     private final HashSet<Entry> residentMeshes = new HashSet<>();
-    private final LinkedHashSet<Entry> bakeQueue = new LinkedHashSet<>();
-    private final HashSet<Entry> queued = new HashSet<>();
-    private final HashSet<Long> baking = new HashSet<>();
+    private final ReferenceLinkedOpenHashSet<Entry> bakeQueue = new ReferenceLinkedOpenHashSet<>();
+    // 切换世界不会取消后台任务，收到结果后再释放名额。
+    private final LongOpenHashSet baking = new LongOpenHashSet();
     private final Map<BlockState, ModelTemplate> templateCache = new HashMap<>();
     private final Map<ResourceLocation, SampledTexture> textureCache = new HashMap<>();
-    private final Matrix4f transform = new Matrix4f();
+    private final DistantMesh.RotorBatch rotorBatch = new DistantMesh.RotorBatch();
     private final Matrix4f rotorModel = new Matrix4f();
     private final Matrix4f rotorTransform = new Matrix4f();
     private final ExecutorService bakeExecutor = Executors.newSingleThreadExecutor(r -> {
@@ -109,12 +115,15 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
     private SectionStorage storage;
     private AuxiliaryTableLoader<MekanismCompat.SectionSnapshot> baseline;
     private ClientLevel level;
+    private long bakeTick;
     private boolean storageLoaded, candidatesDirty = true;
     private float[] cachedWhiteUv;
     private int lastBucketX = Integer.MIN_VALUE, lastBucketZ = Integer.MIN_VALUE;
     private int lastRefreshX = Integer.MIN_VALUE, lastRefreshY = Integer.MIN_VALUE, lastRefreshZ = Integer.MIN_VALUE;
+    private boolean pressure;
+    private net.minecraft.world.phys.Vec3 candidateCenter;
     private double lastCandidateDistance = -1;
-    private int lastCandidateRadius = -1, worldGeneration, bakesInFlight;
+    private int lastCandidateRadius = -1, worldGeneration;
 
     public MekanismDistantRenderer() { active = this; }
 
@@ -142,10 +151,18 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
         var cam = mc.gameRenderer.getMainCamera().getPosition();
         double maxDist = VoxyConfig.CONFIG.createRenderDistance(VoxyConfig.CONFIG.distantMekanismMachinesMaxChunks);
         double prefetchSq = (maxDist + CANDIDATE_PADDING) * (maxDist + CANDIDATE_PADDING);
+        boolean enabled = VoxyConfig.CONFIG.isRenderingEnabled() && VoxyConfig.CONFIG.distantMekanismMachines;
+        if (enabled) {
+            refreshCandidates(cam, maxDist, prefetchSq);
+            // 局部更新和在途任务沿用候选集中心，避免相机折返时漏掉边缘区段。
+            cam = candidateCenter;
+        } else {
+            candidatesDirty = true;
+        }
         drainBaseline(256 - drainUpdates(this.baseline == null ? 256 : 192, cam, prefetchSq), cam, prefetchSq);
-        if (!VoxyConfig.CONFIG.distantMekanismMachines) { discardCompletedBakes(); return; }
-        refreshCandidates(cam.x, cam.y, cam.z, maxDist);
-        uploadCompleted(cam.x, cam.y, cam.z, prefetchSq);
+        if (!enabled) { discardCompletedBakes(); return; }
+        bakeTick++;
+        uploadCompleted(event, cam.x, cam.y, cam.z, prefetchSq);
         scheduleBakes(cam.x, cam.y, cam.z, prefetchSq);
     }
 
@@ -164,13 +181,15 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
     public void onResourceReload() {
         this.worldGeneration++;
         this.bakeQueue.clear();
-        this.queued.clear();
         this.cachedWhiteUv = null;
         freeTemplateRotors();
         this.templateCache.clear();
         this.textureCache.clear();
         RenderTypeTexture.clear();
-        for (Entry e : this.sections.values()) e.closeMesh();
+        for (Entry e : this.sections.values()) {
+            e.failures = 0;
+            e.closeMesh();
+        }
         this.residentMeshes.clear();
         this.candidatesDirty = true;
         discardCompletedBakes();
@@ -192,6 +211,30 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
     }
 
     @Override
+    public void collectNativeDepth(NativeDepthProtection.Batch batch) {
+        if (!VoxyConfig.CONFIG.distantMekanismMachines || level != Minecraft.getInstance().level) return;
+        for (int i = 0; i < nativeCandidates.size(); i++) {
+            var entry = nativeCandidates.get(i);
+            var s = entry.snapshot;
+            if (!batch.section(s.sx(), s.sy(), s.sz(), entry.rotors != null)) continue;
+            for (int k = 0; k < s.entries().size(); k++) {
+                var machine = s.entries().get(k);
+                var tpl = templateCache.get(s.statePalette().get(machine.stateIdx()));
+                if (tpl != null && tpl.rotor != null) {
+                    var r = tpl.rotor;
+                    batch.model(machine.localIndex(), r.px, r.py, r.pz, r.hx, r.hy, r.hz);
+                }
+                if (tpl == null || tpl.bounds == null) {
+                    batch.block(machine.localIndex());
+                    continue;
+                }
+                var b = tpl.bounds;
+                batch.model(machine.localIndex(), b.cx, b.cy, b.cz, b.hx, b.hy, b.hz);
+            }
+        }
+    }
+
+    @Override
     public void render(AbstractRenderPipeline pipeline, Viewport<?> viewport, int depthFunc) {
         if (this.sections.isEmpty() || !VoxyConfig.CONFIG.isRenderingEnabled()
                 || !VoxyConfig.CONFIG.distantMekanismMachines) return;
@@ -204,10 +247,11 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
         double maxDist = VoxyConfig.CONFIG.createRenderDistance(VoxyConfig.CONFIG.distantMekanismMachinesMaxChunks);
         double maxDistSq = maxDist * maxDist;
         int rotorMaxBlocks = VoxyConfig.CONFIG.distantMekanismRotorMaxBlocks;
-        double rotorMaxSq = (double) rotorMaxBlocks * rotorMaxBlocks;
-        double timeSec = rotorMaxBlocks > 0 ? (System.nanoTime() * 1.0e-9) : 0.0;
+        double rotorMaxSq = rotorMaxBlocks < 0 ? maxDistSq : (double) rotorMaxBlocks * rotorMaxBlocks;
+        // 曲率会使叶片水平内收，平直包围盒可能误剔除边缘叶片。
+        boolean cullRotors = VoxyConfig.CONFIG.earthCurveRatio < 50;
+        double timeSec = rotorMaxBlocks != 0 ? (System.nanoTime() * 1.0e-9) : 0.0;
         boolean bound = false, curved = false;
-        var transform = this.transform;
 
         try {
             for (Entry entry : this.candidates) {
@@ -220,39 +264,47 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
                 double distSq = dx * dx + dy * dy + dz * dz;
                 if (distSq > maxDistSq) continue;
                 if (distSq < vanillaDistSq || SectionHandoff.vanillaOwns(s.sx(), s.sy(), s.sz())) continue;
-                if (mesh != null && DistantVisibility.isBoxVisible(viewport,
-                        ox + mesh.minX, oy + mesh.minY, oz + mesh.minZ,
-                        ox + mesh.maxX, oy + mesh.maxY, oz + mesh.maxZ)) {
+                if (mesh != null && mesh.prepareAt(viewport, ox, oy, oz)) {
                     if (!bound) {
                         bindRendererState(pipeline, viewport, depthFunc);
                         curved = DistantShaders.uploadWorldCurvature(viewport.MVP, viewport);
                         bound = true;
                     }
-                    float tdx = (float) (ox - viewport.cameraX), tdy = (float) (oy - viewport.cameraY), tdz = (float) (oz - viewport.cameraZ);
-                    DistantShaders.uploadTranslation(transform, viewport.MVP, tdx, tdy, tdz, curved);
-                    if (curved) transform.set(viewport.MVP).translate(tdx, tdy, tdz);
-                    mesh.drawThin(viewport, transform, ox, oy, oz);
+                    pipeline.staticMeshes.submit(pipeline, viewport, mesh, curved);
                 }
                 if (rotors != null) {
-                    if (!bound) {
-                        bindRendererState(pipeline, viewport, depthFunc);
-                        curved = DistantShaders.uploadWorldCurvature(viewport.MVP, viewport);
-                        bound = true;
-                    }
-                    boolean animate = rotorMaxBlocks > 0 && distSq <= rotorMaxSq;
+                    boolean animate = rotorMaxBlocks != 0 && distSq <= rotorMaxSq;
                     for (RotorInstance r : rotors) {
                         float rdx = (float) (ox + r.wx - viewport.cameraX);
                         float rdy = (float) (oy + r.wy - viewport.cameraY);
                         float rdz = (float) (oz + r.wz - viewport.cameraZ);
+                        var rotor = r.template;
+                        if (cullRotors && !DistantVisibility.isBoxVisible(viewport,
+                                ox + r.wx - rotor.hx, oy + r.wy - rotor.hy, oz + r.wz - rotor.hz,
+                                ox + r.wx + rotor.hx, oy + r.wy + rotor.hy, oz + r.wz + rotor.hz)) continue;
                         float angle = animate ? (float) ((timeSec * r.radPerSec + r.phase) % (Math.PI * 2.0)) : r.phase;
-                        this.rotorModel.translation(rdx, rdy, rdz).rotate(angle, r.ax, r.ay, r.az);
+                        this.rotorModel.translation(rdx, rdy, rdz).rotate(angle, rotor.ax, rotor.ay, rotor.az);
+                        if (!bound) {
+                            bindRendererState(pipeline, viewport, depthFunc);
+                            curved = DistantShaders.uploadWorldCurvature(viewport.MVP, viewport);
+                            bound = true;
+                        }
+                        if (!curved) {
+                            rotorTransform.set(viewport.MVP).mul(rotorModel);
+                            rotorBatch.submit(rotor.mesh, viewport, rotorTransform, ox + r.wx, oy + r.wy, oz + r.wz);
+                            continue;
+                        }
+                        pipeline.staticMeshes.flush(pipeline, viewport);
                         DistantShaders.uploadModel(this.rotorTransform, viewport.MVP, this.rotorModel, curved);
-                        if (curved) this.rotorTransform.set(viewport.MVP).mul(this.rotorModel);
-                        r.mesh.drawThin(viewport, this.rotorTransform, ox + r.wx, oy + r.wy, oz + r.wz);
+                        this.rotorTransform.set(viewport.MVP).mul(this.rotorModel);
+                        rotor.mesh.drawThin(viewport, this.rotorTransform, ox + r.wx, oy + r.wy, oz + r.wz);
                     }
                 }
             }
+            pipeline.staticMeshes.flush(pipeline, viewport);
+            rotorBatch.flush();
         } finally {
+            rotorBatch.reset();
             if (bound) {
                 glUseProgram(0);
                 glBindVertexArray(0);
@@ -313,42 +365,52 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
                 removed.closeMesh();
                 this.residentMeshes.remove(removed);
                 this.bakeQueue.remove(removed);
-                this.queued.remove(removed);
-                this.candidatesDirty = true;
+                if (this.candidates.remove(removed)) nativeCandidates.remove(removed);
             }
             return;
         }
+        boolean near = distanceSq(s, cam.x, cam.y, cam.z) <= prefetchSq;
         Entry existing = this.sections.get(key);
         if (existing == null) {
             existing = new Entry(s);
             this.sections.put(key, existing);
-            this.spatialBuckets.computeIfAbsent(bucketKey(s.sx(), s.sz()), k -> new HashSet<>()).add(key);
-            this.candidatesDirty = true;
+            this.spatialBuckets.computeIfAbsent(bucketKey(s.sx(), s.sz()), k -> new LongLinkedOpenHashSet()).add(key);
+            if (!candidatesDirty && near) {
+                candidates.add(existing);
+                nativeCandidates.offer(existing, s.sx(), s.sz());
+            }
         } else {
+            existing.failures = 0;
             existing.snapshot = s;
             existing.baked = false;
         }
-        if (distanceSq(s, cam.x, cam.y, cam.z) <= prefetchSq && this.queued.add(existing)) this.bakeQueue.add(existing);
+        if (near) this.bakeQueue.add(existing);
     }
 
-    private void refreshCandidates(double cx, double cy, double cz, double maxDist) {
+    private void refreshCandidates(net.minecraft.world.phys.Vec3 center, double maxDist, double prefetchSq) {
+        double cx = center.x, cy = center.y, cz = center.z;
         int bx = Math.floorDiv((int) Math.floor(cx), BUCKET_BLOCKS);
         int bz = Math.floorDiv((int) Math.floor(cz), BUCKET_BLOCKS);
         int ix = (int) Math.floor(cx), iy = (int) Math.floor(cy), iz = (int) Math.floor(cz);
-        int radius = (int) Math.ceil((maxDist + 24.0) / BUCKET_BLOCKS);
-        if (!this.candidatesDirty && bx == this.lastBucketX && bz == this.lastBucketZ && radius == this.lastCandidateRadius
+        int radius = (int) Math.ceil((maxDist + CANDIDATE_PADDING) / BUCKET_BLOCKS);
+        boolean tight = DistantMesh.memoryPressure();
+        if (tight == pressure && !this.candidatesDirty && !nativeCandidates.needsRefresh() && bx == this.lastBucketX && bz == this.lastBucketZ && radius == this.lastCandidateRadius
                 && Math.abs(ix - this.lastRefreshX) < 16 && Math.abs(iy - this.lastRefreshY) < 16
-                && Math.abs(iz - this.lastRefreshZ) < 16 && Math.abs(maxDist - this.lastCandidateDistance) < 1.0) return;
+                && Math.abs(iz - this.lastRefreshZ) < 16 && maxDist == this.lastCandidateDistance) return;
 
+        pressure = tight;
+        candidateCenter = center;
+        nativeCandidates.reset(cx, cz, 16);
         this.candidates.clear();
-        double prefetchSq = (maxDist + CANDIDATE_PADDING) * (maxDist + CANDIDATE_PADDING);
-        double evictSq = (maxDist + CANDIDATE_PADDING * 2.0) * (maxDist + CANDIDATE_PADDING * 2.0);
+        double evictSq = tight ? prefetchSq : (maxDist + CANDIDATE_PADDING * 2.0) * (maxDist + CANDIDATE_PADDING * 2.0);
         NearbyBuckets.forEach(this.spatialBuckets, bx, bz, radius, bucket -> {
-            for (long key : bucket) {
+            for (var keys = bucket.iterator(); keys.hasNext();) {
+                long key = keys.nextLong();
                 Entry e = this.sections.get(key);
                 if (e != null && distanceSq(e.snapshot, cx, cy, cz) <= prefetchSq) {
                     this.candidates.add(e);
-                    if (!e.baked && !this.baking.contains(key) && this.queued.add(e)) this.bakeQueue.add(e);
+                    nativeCandidates.offer(e, e.snapshot.sx(), e.snapshot.sz());
+                    if (!e.baked && !this.baking.contains(key)) this.bakeQueue.add(e);
                 }
             }
         });
@@ -363,15 +425,19 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
     }
 
     private void scheduleBakes(double cx, double cy, double cz, double prefetchSq) {
-        for (int checks = 32; this.bakesInFlight < MAX_BAKES_IN_FLIGHT && checks-- > 0 && !this.bakeQueue.isEmpty(); ) {
+        for (int checks = Math.min(32, this.bakeQueue.size()); this.baking.size() < MAX_BAKES_IN_FLIGHT && checks-- > 0 && !this.bakeQueue.isEmpty(); ) {
             Entry entry = this.bakeQueue.removeFirst();
-            this.queued.remove(entry);
             long key = MekanismStore.key(entry.snapshot.sx(), entry.snapshot.sy(), entry.snapshot.sz());
             if (this.sections.get(key) != entry || entry.baked || this.baking.contains(key)
                     || distanceSq(entry.snapshot, cx, cy, cz) > prefetchSq) continue;
+            if (entry.failures > 2) continue;
+            if (entry.failures != 0 && bakeTick < entry.retryTick) {
+                this.bakeQueue.add(entry);
+                continue;
+            }
             float[] whiteUv = resolveWhiteUv();
             if (whiteUv == null) {
-                if (this.queued.add(entry)) this.bakeQueue.add(entry);
+                this.bakeQueue.add(entry);
                 break;
             }
             MekanismCompat.SectionSnapshot snap = entry.snapshot;
@@ -379,32 +445,50 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
             RotorInstance[] rotors = collectRotors(snap, templates);
             int gen = this.worldGeneration;
             this.baking.add(key);
-            this.bakesInFlight++;
             this.bakeExecutor.execute(() -> {
                 DistantMeshBuilder.CpuMesh mesh = null;
+                boolean failed = true;
                 try {
                     mesh = bakeMesh(snap, templates);
-                } catch (Throwable t) {
+                    failed = false;
+                } catch (RuntimeException | LinkageError t) {
                     Logger.error("Baking Mekanism LOD section " + snap.sx() + "," + snap.sy() + "," + snap.sz(), t);
+                } finally {
+                    this.completedBakes.add(new BakeResult(key, gen, snap, failed, mesh, rotors));
                 }
-                this.completedBakes.add(new BakeResult(key, gen, snap, mesh, rotors));
             });
         }
     }
 
-    private void uploadCompleted(double cx, double cy, double cz, double prefetchSq) {
+    private void uploadCompleted(ClientTickEvent.Post event, double cx, double cy, double cz, double prefetchSq) {
         int uploads = 0;
-        for (BakeResult r; uploads < MAX_UPLOADS_PER_TICK && (r = this.completedBakes.poll()) != null; ) {
-            this.bakesInFlight = Math.max(0, this.bakesInFlight - 1);
+        for (BakeResult r; uploads < MAX_UPLOADS_PER_TICK && MeshUploadBudget.allow(event, uploads) && (r = this.completedBakes.poll()) != null; ) {
             this.baking.remove(r.key);
             Entry entry = this.sections.get(r.key);
-            if (r.generation != this.worldGeneration || entry == null || entry.snapshot != r.snapshot
-                    || distanceSq(entry.snapshot, cx, cy, cz) > prefetchSq) {
+            boolean nearby = entry != null && distanceSq(entry.snapshot, cx, cy, cz) <= prefetchSq;
+            if (!nearby || r.generation != this.worldGeneration || entry.snapshot != r.snapshot) {
                 if (r.mesh != null) r.mesh.free();
+                // 旧任务占用期间，新快照可能已出队。
+                if (nearby) this.bakeQueue.add(entry);
+                continue;
+            }
+            // 空模型可正常提交，异常保留旧网格并延迟重试。
+            if (r.failed) {
+                retry(entry);
+                continue;
+            }
+            MeshUploadBudget.record(uploads, r.mesh == null ? 0 : r.mesh.byteSize());
+            DistantMesh replacement;
+            try {
+                replacement = DistantMeshBuilder.uploadStatic(r.mesh);
+            } catch (RuntimeException error) {
+                Logger.error("Uploading Mekanism LOD section", error);
+                retry(entry);
                 continue;
             }
             entry.closeMesh();
-            entry.mesh = DistantMeshBuilder.upload(r.mesh);
+            entry.failures = 0;
+            entry.mesh = replacement;
             entry.rotors = r.rotors;
             entry.baked = true;
             if (entry.mesh != null || entry.rotors != null) this.residentMeshes.add(entry);
@@ -413,9 +497,15 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
         }
     }
 
+    private void retry(Entry entry) {
+        if (++entry.failures > 2) return;
+        entry.retryTick = bakeTick + 20L * entry.failures;
+        bakeQueue.add(entry);
+    }
+
     private void discardCompletedBakes() {
+        this.candidatesDirty = true;
         for (BakeResult r; (r = this.completedBakes.poll()) != null; ) {
-            this.bakesInFlight = Math.max(0, this.bakesInFlight - 1);
             this.baking.remove(r.key);
             if (r.mesh != null) r.mesh.free();
         }
@@ -649,7 +739,14 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
                 }
             }
             DistantMesh rotorMesh = rotorBuilder.build();
-            return rotorMesh == null ? null : new RotorTemplate(rotorMesh, px, py, pz, ax, ay, az);
+            if (rotorMesh == null) return null;
+            // 旋转扫掠范围只算一次，轴向沿用叶片厚度。
+            float x = Math.max(Math.abs(rotorMesh.minX), Math.abs(rotorMesh.maxX));
+            float y = Math.max(Math.abs(rotorMesh.minY), Math.abs(rotorMesh.maxY));
+            float z = Math.max(Math.abs(rotorMesh.minZ), Math.abs(rotorMesh.maxZ));
+            float radius = (float) Math.sqrt(x * x + y * y + z * z);
+            return new RotorTemplate(rotorMesh, px, py, pz, ax, ay, az,
+                    ax == 0 ? radius : x, ay == 0 ? radius : y, az == 0 ? radius : z);
         } catch (Throwable t) {
             rotorBuilder.discard();
             return null;
@@ -762,7 +859,7 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
             float degPerTick = Math.max(0.0f, 32.0f * (yHub - minBuild) / worldHeight);
             float radPerSec = degPerTick * DEG_PER_TICK_TO_RAD_PER_SEC;
             float phase = ((idx * 2654435761L) & 0xFFFF) * (6.2831853f / 65536.0f);
-            out[k++] = new RotorInstance(rt.mesh, lx + rt.px, ly + rt.py, lz + rt.pz, rt.ax, rt.ay, rt.az, phase, radPerSec);
+            out[k++] = new RotorInstance(rt, lx + rt.px, ly + rt.py, lz + rt.pz, phase, radPerSec);
         }
         return out;
     }
@@ -1074,18 +1171,35 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
             int vc = quads * 4;
             return vc == 0 && rotor == null ? ModelTemplate.EMPTY : new ModelTemplate(vc,
                     Arrays.copyOf(this.xyz, vc * 3), Arrays.copyOf(this.uv, vc * 2),
-                    Arrays.copyOf(this.shade, vc), Arrays.copyOf(this.face, vc), Arrays.copyOf(this.rgb, vc), rotor);
+                    Arrays.copyOf(this.shade, vc), Arrays.copyOf(this.face, vc), Arrays.copyOf(this.rgb, vc), rotor, Bounds.of(this.xyz, vc));
         }
     }
 
-    private record RotorTemplate(DistantMesh mesh, float px, float py, float pz, float ax, float ay, float az) {}
-    private record RotorInstance(DistantMesh mesh, float wx, float wy, float wz,
-                                 float ax, float ay, float az, float phase, float radPerSec) {}
+    private record RotorTemplate(DistantMesh mesh, float px, float py, float pz, float ax, float ay, float az,
+                                 float hx, float hy, float hz) {}
+    private record RotorInstance(RotorTemplate template, float wx, float wy, float wz, float phase, float radPerSec) {}
+
+    private record Bounds(float cx, float cy, float cz, float hx, float hy, float hz) {
+        static Bounds of(float[] xyz, int vertices) {
+            if (vertices == 0) return null;
+            float x0 = xyz[0], y0 = xyz[1], z0 = xyz[2], x1 = x0, y1 = y0, z1 = z0;
+            for (int i = 3; i < vertices * 3; i += 3) {
+                x0 = Math.min(x0, xyz[i]);
+                y0 = Math.min(y0, xyz[i + 1]);
+                z0 = Math.min(z0, xyz[i + 2]);
+                x1 = Math.max(x1, xyz[i]);
+                y1 = Math.max(y1, xyz[i + 1]);
+                z1 = Math.max(z1, xyz[i + 2]);
+            }
+            return new Bounds((x0 + x1) * .5f, (y0 + y1) * .5f, (z0 + z1) * .5f,
+                    (x1 - x0) * .5f, (y1 - y0) * .5f, (z1 - z0) * .5f);
+        }
+    }
 
     private record ModelTemplate(int vertexCount, float[] xyz, float[] uv, float[] shade, byte[] face, int[] rgb,
-                                 RotorTemplate rotor) {
+                                 RotorTemplate rotor, Bounds bounds) {
         static final ModelTemplate EMPTY = new ModelTemplate(0, new float[0], new float[0], new float[0],
-                new byte[0], new int[0], null);
+                new byte[0], new int[0], null, null);
     }
 
     private static long bucketKey(int sx, int sz) {
@@ -1100,22 +1214,25 @@ public final class MekanismDistantRenderer implements LodPipelineHooks.Renderer 
 
     private void clearMeshes() {
         this.worldGeneration++;
-        this.bakeQueue.clear(); this.queued.clear(); this.baking.clear(); this.bakesInFlight = 0;
+        this.bakeQueue.clear();
         discardCompletedBakes();
         for (Entry e : this.sections.values()) e.closeMesh();
         this.sections.clear(); this.spatialBuckets.clear();
+        nativeCandidates.clear();
         this.candidates.clear(); this.residentMeshes.clear();
         this.candidatesDirty = true;
     }
 
     private record Update(SectionStorage storage, MekanismCompat.SectionSnapshot snapshot) {}
-    private record BakeResult(long key, int generation, MekanismCompat.SectionSnapshot snapshot,
+    private record BakeResult(long key, int generation, MekanismCompat.SectionSnapshot snapshot, boolean failed,
                               DistantMeshBuilder.CpuMesh mesh, RotorInstance[] rotors) {}
 
     private static final class Entry {
         MekanismCompat.SectionSnapshot snapshot;
         DistantMesh mesh;
         RotorInstance[] rotors;
+        int failures;
+        long retryTick;
         boolean baked;
         Entry(MekanismCompat.SectionSnapshot snapshot) { this.snapshot = snapshot; }
         void closeMesh() {
